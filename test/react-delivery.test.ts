@@ -166,4 +166,54 @@ describe('useQuoteEngine delivery receipts', () => {
     expect(engine.lastSubmission).toBeNull();
     expect(engine.isSubmitted).toBe(false);
   });
+  it('blocks a concurrent same-render submit without exposing another lead receipt', async () => {
+    let resolveFirst!: (response:{ok:boolean;status:number})=>void;
+    const response=new Promise<{ok:boolean;status:number}>(resolve=>{resolveFirst=resolve;});
+    const fetchMock=vi.fn().mockReturnValueOnce(response).mockResolvedValue({ok:true,status:204});
+    vi.stubGlobal('fetch',fetchMock);
+    let first!:Promise<QuoteSubmission>;
+    let duplicate!:Promise<unknown>;
+    act(()=>{
+      first=engine.submitLead(COMPLETE_LEAD,{webhookUrl:'https://example.test/lead'});
+      duplicate=engine.submitLead({...COMPLETE_LEAD,email:'other@example.test'},{webhookUrl:'https://example.test/lead'}).catch(e=>e);
+    });
+    await act(async()=>{resolveFirst({ok:true,status:204});await first;});
+    expect(await duplicate).toBeInstanceOf(Error);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(engine.lastSubmission?.lead.email).toBe(COMPLETE_LEAD.email);
+  });
+  it('does not restore old receipt after reset or allow overlapping new dispatch', async()=>{
+    let resolveFirst!: (response:{ok:boolean;status:number})=>void;
+    const response=new Promise<{ok:boolean;status:number}>(resolve=>{resolveFirst=resolve;});
+    const fetchMock=vi.fn().mockReturnValueOnce(response).mockResolvedValue({ok:true,status:204});
+    vi.stubGlobal('fetch',fetchMock);
+    let first!: Promise<QuoteSubmission>;
+    let blocked!: Promise<unknown>;
+    act(()=>{first=engine.submitLead(COMPLETE_LEAD,{webhookUrl:'https://example.test/lead'});engine.reset();});
+    act(()=>{blocked=engine.submitLead({...COMPLETE_LEAD,email:'second@example.test'},{webhookUrl:'https://example.test/lead'}).catch(e=>e);});
+    await act(async()=>{resolveFirst({ok:true,status:202});await first;await blocked;});
+    expect(await blocked).toBeInstanceOf(Error);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect((await first).delivery?.httpStatus).toBe(202);
+    expect(engine.deliveryReceipt).toBeNull();
+    expect(engine.lastSubmission).toBeNull();
+    expect(engine.isSubmitted).toBe(false);
+    expect(engine.isSubmitting).toBe(false);
+    await act(async()=>{await engine.submitLead({...COMPLETE_LEAD,email:'second@example.test'},{webhookUrl:'https://example.test/lead'});});
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(engine.deliveryReceipt?.httpStatus).toBe(204);
+  });
+  it('old render closure cannot dispatch after reset; successful current generation cannot repeat',async()=>{
+    const fetchMock=vi.fn().mockResolvedValue({ok:true,status:204});
+    vi.stubGlobal('fetch',fetchMock);
+    const old=engine.submitLead;
+    await act(async()=>{await engine.submitLead(COMPLETE_LEAD,{webhookUrl:'https://example.test/lead'});});
+    await expect(engine.submitLead(COMPLETE_LEAD,{webhookUrl:'https://example.test/lead'})).rejects.toThrow('quote submission');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await act(async()=>{engine.reset();});
+    await expect(old(COMPLETE_LEAD,{webhookUrl:'https://example.test/lead'})).rejects.toThrow('earlier generation');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await act(async()=>{await engine.submitLead(COMPLETE_LEAD,{webhookUrl:'https://example.test/lead'});});
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });

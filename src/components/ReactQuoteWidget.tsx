@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { SubmissionGenerationGuard } from '../core/submission-generation';
 import {
   LeadDeliveryReceipt,
   QuoteResult,
@@ -117,6 +118,8 @@ export function useQuoteEngine(
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [lastSubmission, setLastSubmission] = useState<QuoteSubmission | null>(null);
   const [deliveryReceipt, setDeliveryReceipt] = useState<LeadDeliveryReceipt | null>(null);
+  const submissionGuard = useRef(new SubmissionGenerationGuard());
+  const [submissionGeneration, setSubmissionGeneration] = useState(0);
 
   // Recalculate on state change
   useEffect(() => {
@@ -125,6 +128,7 @@ export function useQuoteEngine(
   }, [schema, formState]);
 
   const updateField = useCallback((fieldId: string, value: any) => {
+    if (submissionGuard.current.busy) return;
     setFormState(prev => {
       const next = { ...prev, [fieldId]: sanitizeInput(value) };
       return next;
@@ -137,6 +141,7 @@ export function useQuoteEngine(
   }, []);
 
   const nextStep = useCallback(() => {
+    if (submissionGuard.current.busy) return false;
     const currentStep = schema.steps[currentStepIndex];
     if (!currentStep) return false;
 
@@ -164,59 +169,75 @@ export function useQuoteEngine(
   }, [schema, currentStepIndex, formState]);
 
   const prevStep = useCallback(() => {
+    if (submissionGuard.current.busy) return;
     if (currentStepIndex > 0) {
       setCurrentStepIndex(prev => prev - 1);
     }
   }, [currentStepIndex]);
 
   const submitLead = useCallback(async (leadData: Record<string, any>, options: { webhookUrl?: string; sourceLabel?: string } = {}) => {
-    setIsSubmitting(true);
-    const attribution = extractAttribution({ sourceLabel: options.sourceLabel });
+    const guard = submissionGuard.current;
+    const attempt = guard.begin(submissionGeneration);
+    if (!attempt) throw new Error('A quote submission is active, complete, or from an earlier generation. Start a new quote after it settles.');
+    let captured = false;
+    try {
+      setIsSubmitting(true);
+      const attribution = extractAttribution({ sourceLabel: options.sourceLabel });
 
-    const submission: QuoteSubmission = {
-      quoteId: quote.quoteId,
-      schemaId: schema.id,
-      schemaName: schema.name,
-      quote,
-      formState,
-      lead: {
-        name: sanitizeInput(leadData.name),
-        email: sanitizeInput(leadData.email),
-        phone: sanitizeInput(leadData.phone || ''),
-        address: sanitizeInput(leadData.address || ''),
-        zipCode: sanitizeInput(leadData.zipCode || ''),
-        preferredDate: sanitizeInput(leadData.preferredDate || ''),
-        preferredTime: sanitizeInput(leadData.preferredTime || ''),
-        notes: sanitizeInput(leadData.notes || '')
-      },
-      attribution,
-      submittedAt: new Date().toISOString(),
-      metadata: schema.metadata
-    };
+      const submission: QuoteSubmission = {
+        quoteId: quote.quoteId,
+        schemaId: schema.id,
+        schemaName: schema.name,
+        quote,
+        formState,
+        lead: {
+          name: sanitizeInput(leadData.name),
+          email: sanitizeInput(leadData.email),
+          phone: sanitizeInput(leadData.phone || ''),
+          address: sanitizeInput(leadData.address || ''),
+          zipCode: sanitizeInput(leadData.zipCode || ''),
+          preferredDate: sanitizeInput(leadData.preferredDate || ''),
+          preferredTime: sanitizeInput(leadData.preferredTime || ''),
+          notes: sanitizeInput(leadData.notes || '')
+        },
+        attribution,
+        submittedAt: new Date().toISOString(),
+        metadata: schema.metadata
+      };
 
-    // Truthful delivery receipt: only a resolved fetch with response.ok === true
-    // counts as acceptance. Without a webhookUrl the submission is handed back to
-    // the caller (local handling), which is recorded as callback-only.
-    if (options.webhookUrl) {
-      const delivery = await deliverSubmissionViaWebhook(options.webhookUrl, submission);
-      if (delivery.status === 'rejected' || delivery.status === 'failed') {
-        console.warn('[useQuoteEngine] Webhook delivery notice:', delivery.message);
+      if (!guard.isCurrent(attempt)) throw new Error('The quote was reset before dispatch.');
+      // Truthful delivery receipt: only a resolved fetch with response.ok === true
+      // counts as acceptance. Without a webhookUrl the submission is handed back to
+      // the caller (local handling), which is recorded as callback-only.
+      if (options.webhookUrl) {
+        const delivery = await deliverSubmissionViaWebhook(options.webhookUrl, submission);
+        submission.delivery = delivery;
+        captured = true;
+        if (delivery.status === 'rejected' || delivery.status === 'failed') {
+          try { console.warn('[useQuoteEngine] Webhook delivery notice:', delivery.message); } catch { /* Diagnostics cannot erase a receipt. */ }
+        }
+      } else {
+        submission.delivery = createCallbackOnlyReceipt();
       }
-      submission.delivery = delivery;
-    } else {
-      submission.delivery = createCallbackOnlyReceipt();
+
+      captured = true;
+      try { trackLeadSubmitted(schema.id, submission.quoteId, submission.quote.target, submission.lead.email); } catch { /* Analytics cannot discard a captured submission. */ }
+
+      if (guard.isCurrent(attempt)) {
+        setIsSubmitted(true);
+        setLastSubmission(submission);
+        setDeliveryReceipt(submission.delivery ?? null);
+      }
+      return submission;
+    } finally {
+      guard.finish(attempt, captured);
+      setIsSubmitting(guard.busy);
     }
-
-    trackLeadSubmitted(schema.id, submission.quoteId, quote.target, submission.lead.email);
-
-    setIsSubmitting(false);
-    setIsSubmitted(true);
-    setLastSubmission(submission);
-    setDeliveryReceipt(submission.delivery ?? null);
-    return submission;
-  }, [schema, quote, formState]);
+  }, [schema, quote, formState, submissionGeneration]);
 
   const reset = useCallback(() => {
+    const guard = submissionGuard.current;
+    setSubmissionGeneration(guard.reset());
     const defaults: Record<string, any> = {};
     schema.steps.forEach(step => {
       step.fields.forEach(f => {
@@ -226,7 +247,7 @@ export function useQuoteEngine(
     setFormState({ ...defaults, ...initialState });
     setCurrentStepIndex(0);
     setIsSubmitted(false);
-    setIsSubmitting(false);
+    setIsSubmitting(guard.busy);
     setLastSubmission(null);
     setDeliveryReceipt(null);
     setFieldErrors({});

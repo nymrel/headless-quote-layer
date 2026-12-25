@@ -20,6 +20,7 @@ import {
   deliverSubmissionViaWebhook,
   describeLeadDelivery
 } from '../core/lead-delivery';
+import { SubmissionGenerationGuard } from '../core/submission-generation';
 import { extractAttribution, trackLeadSubmitted, trackQuoteCalculated, trackQuoteViewed, trackStepCompleted } from '../core/attribution';
 import { getShadowStyles, resolveTheme } from './WarmTheme';
 
@@ -55,6 +56,7 @@ export class NymrelQuoteWidget {
   private showBreakdownModal = false;
   private isSubmitted = false;
   private isSubmitting = false;
+  private submissionGuard = new SubmissionGenerationGuard();
   private lastSubmission: QuoteSubmission | null = null;
   private lastDeliveryReceipt: LeadDeliveryReceipt | null = null;
   private sourceLabel?: string;
@@ -104,6 +106,7 @@ export class NymrelQuoteWidget {
    * Update Form State and trigger reactive recalculation
    */
   public updateState(fieldId: string, value: any): void {
+    if (this.submissionGuard.busy) return;
     this.formState[fieldId] = sanitizeInput(value);
     delete this.fieldErrors[fieldId];
     this.recalculate();
@@ -134,6 +137,7 @@ export class NymrelQuoteWidget {
    * Go to next step
    */
   public nextStep(): boolean {
+    if (this.submissionGuard.busy) return false;
     const isLeadStep = this.isLeadFormStep();
     if (!isLeadStep) {
       const currentStep = this.schema.steps[this.currentStepIndex];
@@ -181,6 +185,7 @@ export class NymrelQuoteWidget {
    * Go to previous step
    */
   public prevStep(): void {
+    if (this.submissionGuard.busy) return;
     if (this.currentStepIndex > 0) {
       this.currentStepIndex--;
       this.stepStartTime = Date.now();
@@ -207,118 +212,136 @@ export class NymrelQuoteWidget {
    * Submit lead capture and finalize quote
    */
   public async submitLead(leadData: Record<string, any>): Promise<QuoteSubmission | null> {
-    const leadFormConfig = this.schema.leadForm;
-    this.fieldErrors = {};
-    for (const [name, value] of Object.entries(leadData)) {
-      this.leadState[name] = String(sanitizeInput(value) ?? '');
-    }
-
-    // Validate Lead Data
-    if (!leadData.name || String(leadData.name).trim() === '') {
-      this.fieldErrors['lead_name'] = 'Full Name is required.';
-    }
-
-    if (!isValidEmail(leadData.email)) {
-      this.fieldErrors['lead_email'] = 'A valid email address is required.';
-    }
-
-    if (leadFormConfig?.requirePhone) {
-      const phoneRegex = /^[+]?[(]?[0-9]{3}[)]?[-\s.]?[0-9]{3}[-\s.]?[0-9]{4,6}$/;
-      if (!leadData.phone || !phoneRegex.test(String(leadData.phone))) {
-        this.fieldErrors['lead_phone'] = 'Phone number is required.';
-      }
-    }
-
-    if (leadFormConfig?.requireAddress && !leadData.address) {
-      this.fieldErrors['lead_address'] = 'Street address or zip code is required.';
-    }
-
-    if (Object.keys(this.fieldErrors).length > 0) {
-      this.render();
-      return null;
-    }
-
-    this.isSubmitting = true;
-    this.render();
-
-    const attribution = extractAttribution({ sourceLabel: this.sourceLabel });
-
-    const submission: QuoteSubmission = {
-      quoteId: this.currentQuote.quoteId,
-      schemaId: this.schema.id,
-      schemaName: this.schema.name,
-      quote: this.currentQuote,
-      formState: { ...this.formState },
-      lead: {
-        name: sanitizeInput(leadData.name),
-        email: sanitizeInput(leadData.email),
-        phone: sanitizeInput(leadData.phone || ''),
-        address: sanitizeInput(leadData.address || ''),
-        zipCode: sanitizeInput(leadData.zipCode || ''),
-        preferredDate: sanitizeInput(leadData.preferredDate || ''),
-        preferredTime: sanitizeInput(leadData.preferredTime || ''),
-        notes: sanitizeInput(leadData.notes || '')
-      },
-      attribution,
-      submittedAt: new Date().toISOString(),
-      metadata: this.schema.metadata
-    };
-
+    const attempt = this.submissionGuard.begin();
+    if (!attempt) return null;
+    let captured = false;
     try {
+      const leadFormConfig = this.schema.leadForm;
+      this.fieldErrors = {};
+      for (const [name, value] of Object.entries(leadData)) {
+        this.leadState[name] = String(sanitizeInput(value) ?? '');
+      }
+
+      // Validate Lead Data
+      if (!leadData.name || String(leadData.name).trim() === '') {
+        this.fieldErrors['lead_name'] = 'Full Name is required.';
+      }
+
+      if (!isValidEmail(leadData.email)) {
+        this.fieldErrors['lead_email'] = 'A valid email address is required.';
+      }
+
+      if (leadFormConfig?.requirePhone) {
+        const phoneRegex = /^[+]?[(]?[0-9]{3}[)]?[-\s.]?[0-9]{3}[-\s.]?[0-9]{4,6}$/;
+        if (!leadData.phone || !phoneRegex.test(String(leadData.phone))) {
+          this.fieldErrors['lead_phone'] = 'Phone number is required.';
+        }
+      }
+
+      if (leadFormConfig?.requireAddress && !leadData.address) {
+        this.fieldErrors['lead_address'] = 'Street address or zip code is required.';
+      }
+
+      if (Object.keys(this.fieldErrors).length > 0) {
+        return null;
+      }
+
+      this.isSubmitting = true;
+      this.render();
+      if (!this.submissionGuard.isCurrent(attempt)) return null;
+      const attribution = extractAttribution({ sourceLabel: this.sourceLabel });
+
+      const submission: QuoteSubmission = {
+        quoteId: this.currentQuote.quoteId,
+        schemaId: this.schema.id,
+        schemaName: this.schema.name,
+        quote: this.currentQuote,
+        formState: { ...this.formState },
+        lead: {
+          name: sanitizeInput(leadData.name),
+          email: sanitizeInput(leadData.email),
+          phone: sanitizeInput(leadData.phone || ''),
+          address: sanitizeInput(leadData.address || ''),
+          zipCode: sanitizeInput(leadData.zipCode || ''),
+          preferredDate: sanitizeInput(leadData.preferredDate || ''),
+          preferredTime: sanitizeInput(leadData.preferredTime || ''),
+          notes: sanitizeInput(leadData.notes || '')
+        },
+        attribution,
+        submittedAt: new Date().toISOString(),
+        metadata: this.schema.metadata
+      };
+
+      if (!this.submissionGuard.isCurrent(attempt)) return null;
       // 1. Dispatch Webhook POST if configured, recording a truthful receipt.
       //    Only a resolved fetch with response.ok === true counts as acceptance.
       if (this.webhookUrl) {
         const delivery = await deliverSubmissionViaWebhook(this.webhookUrl, submission);
-        if (delivery.status === 'rejected' || delivery.status === 'failed') {
-          console.warn('[NymrelQuote] Webhook delivery notice:', delivery.message);
-        }
         submission.delivery = delivery;
+        captured = true;
+        if (delivery.status === 'rejected' || delivery.status === 'failed') {
+          try { console.warn('[NymrelQuote] Webhook delivery notice:', delivery.message); } catch { /* Diagnostics cannot erase a receipt. */ }
+        }
       } else {
         submission.delivery = this.callbacks.onSubmit
           ? createCallbackOnlyReceipt()
           : createNotConfiguredReceipt();
       }
 
-      // 2. Call user callback
-      if (this.callbacks.onSubmit) {
+      // 2. Call the handler only while the originating generation is current.
+      // It may already have started before reset, but reset never retries it.
+      let observedReceipt = { ...submission.delivery! };
+      if (this.callbacks.onSubmit && this.submissionGuard.isCurrent(attempt)) {
+        captured = true;
         try {
           await this.callbacks.onSubmit(submission);
         } catch (error) {
           submission.localHandlingFailed = true;
-          if (submission.delivery?.channel === 'callback') {
-            submission.delivery = {
-              ...submission.delivery,
+          if (observedReceipt.channel === 'callback') {
+            observedReceipt = {
+              ...observedReceipt,
               status: 'failed',
               ok: false,
               message: 'The page handler failed. No external delivery was attempted by the widget. Your quote is shown below.'
             };
           }
-          try { this.callbacks.onError?.(error as Error); } catch { /* Keep the observed receipt. */ }
+          if (this.submissionGuard.isCurrent(attempt)) {
+            try { this.callbacks.onError?.(error as Error); } catch { /* Keep the observed receipt. */ }
+          }
         }
       }
+      // A page handler cannot promote/rewrite the widget-observed receipt.
+      submission.delivery = observedReceipt;
 
-      // 3. Track GA4/GTM event
+      // 3. Track the original capture, with original quote identity.
+      captured = true;
       try { trackLeadSubmitted(
         this.schema.id,
         submission.quoteId,
-        this.currentQuote.target,
+        submission.quote.target,
         submission.lead.email
       ); } catch { /* Analytics cannot discard a captured submission. */ }
 
-      this.isSubmitting = false;
-      this.isSubmitted = true;
-      this.lastSubmission = submission;
-      this.lastDeliveryReceipt = submission.delivery ?? null;
-      this.render();
+      if (this.submissionGuard.isCurrent(attempt)) {
+        this.isSubmitted = true;
+        this.lastSubmission = submission;
+        this.lastDeliveryReceipt = submission.delivery ?? null;
+      }
       return submission;
     } catch (err: any) {
-      this.isSubmitting = false;
-      if (this.callbacks.onError) {
-        this.callbacks.onError(err);
+      if (this.submissionGuard.isCurrent(attempt)) {
+        try { this.callbacks.onError?.(err); } catch { /* A handler must not strand the attempt lock. */ }
+        if (this.submissionGuard.isCurrent(attempt)) {
+          this.fieldErrors['_global'] = 'Submission failed. Please check your connection and try again.';
+        }
       }
-      this.fieldErrors['_global'] = 'Submission failed. Please check your connection and try again.';
-      this.render();
       return null;
+    } finally {
+      this.submissionGuard.finish(attempt, captured);
+      this.isSubmitting = this.submissionGuard.busy;
+      try { this.render(); } catch (error) {
+        try { this.callbacks.onError?.(error as Error); } catch { /* Keep the observed result. */ }
+      }
     }
   }
 
@@ -335,6 +358,7 @@ export class NymrelQuoteWidget {
    * Reset Quote to initial state
    */
   public reset(): void {
+    this.submissionGuard.reset();
     this.formState = {};
     this.schema.steps.forEach(step => {
       step.fields.forEach(field => {
@@ -345,7 +369,7 @@ export class NymrelQuoteWidget {
     });
     this.currentStepIndex = 0;
     this.isSubmitted = false;
-    this.isSubmitting = false;
+    this.isSubmitting = this.submissionGuard.busy;
     this.lastSubmission = null;
     this.lastDeliveryReceipt = null;
     this.fieldErrors = {};
@@ -919,6 +943,9 @@ export class NymrelQuoteWidget {
     // 5. Lead Form Submission
     const leadForm = this.container.querySelector<HTMLFormElement>('#nym-lead-form');
     if (leadForm) {
+      if (this.isSubmitting) {
+        leadForm.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>('input, select, textarea, button').forEach(control => { control.disabled = true; });
+      }
       const preserveLeadInput = (event: Event): void => {
         const input = event.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
         if (input.name) this.leadState[input.name] = input.value;
